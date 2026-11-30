@@ -112,7 +112,10 @@ data class FileState(
     val originDeviceId: String? = null,
     val streamProtocol: String? = null,
     val isPlaceholder: Boolean = false,
-    var savedPosition: Long = 0
+    var savedPosition: Long = 0,
+    // Для стрима ошибку нужно пересобрать из исходного URL. Иначе
+    // rebuildSourceAfterError() уходит в playVideo() и получает 404 resolver'а.
+    val streamUrl: String? = null
 )
 
 // State Machine для состояний плеера
@@ -310,6 +313,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun isMediaContentType(type: String?): Boolean {
         return type != null && mediaContentTypes.contains(type)
+    }
+
+    /** Протокол по URL, когда сервер не прислал stream_protocol явно. */
+    private fun inferStreamProtocol(url: String): String {
+        // Query/fragment могут содержать ".ts" в токене — смотрим только путь.
+        val path = url.substringBefore('?').substringBefore('#')
+        return when {
+            path.contains(".mpd", ignoreCase = true) -> "dash"
+            path.contains(".m3u8", ignoreCase = true) -> "hls"
+            path.contains(".mp2t", ignoreCase = true) || path.contains(".ts", ignoreCase = true)
+                    || path.contains("/udp/", ignoreCase = true) -> "raw"
+            else -> "auto"
+        }
+    }
+
+    /**
+     * Приводим протокол от сервера к поддерживаемым Media3-источникам:
+     * hls, dash или progressive (raw/MP4/MP2T). HLS больше не fallback
+     * для неизвестных протоколов: MPEG-TS в HlsMediaSource падает с
+     * ParserException.
+     */
+    private fun normalizeStreamProtocol(protocol: String?, url: String): String {
+        val value = protocol?.trim()?.lowercase().orEmpty()
+        return when (value) {
+            "hls", "m3u8" -> "hls"
+            "dash", "mpd" -> "dash"
+            "raw", "ts", "mp2t", "mpegts" -> "raw"
+            "", "auto" -> inferStreamProtocol(url)
+            else -> value
+        }
     }
 
     private fun clearImageView() {
@@ -1610,12 +1643,7 @@ class MainActivity : AppCompatActivity() {
             val page = data.optInt("page", 1)
             val streamUrl = data.optString("stream_url").takeIf { it.isNotBlank() }
             val streamProtocolRaw = data.optString("stream_protocol", "").trim().lowercase()
-            val streamProtocol = when {
-                streamProtocolRaw.isNotBlank() -> streamProtocolRaw
-                streamUrl?.contains(".mpd", ignoreCase = true) == true -> "dash"
-                streamUrl?.contains(".m3u8", ignoreCase = true) == true -> "hls"
-                else -> "hls"
-            }
+            val streamProtocol = normalizeStreamProtocol(streamProtocolRaw, streamUrl.orEmpty())
             val originalName = data.optString("originalName").takeIf { it.isNotBlank() }
                 ?: data.optString("original_name").takeIf { it.isNotBlank() }
             // НОВОЕ: Запоминаем устройство, с которого нужно брать контент (для статических файлов из "Все файлы")
@@ -1689,8 +1717,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 "streaming" -> {
                     if (!streamUrl.isNullOrEmpty()) {
+                        // currentFileState выставляется в loadNewStream(): только
+                        // там известны полный URL и итоговый протокол стрима.
                         playStream(streamUrl, streamProtocol, fileName ?: "")
-                        currentFileState = FileState("streaming", fileName ?: "", 1, streamProtocol = streamProtocol)
                         playbackFlags.skipPlaceholderOnVideoEnd = false
                     } else {
                         Log.e(TAG, "Stream URL is missing")
@@ -1956,13 +1985,19 @@ class MainActivity : AppCompatActivity() {
      * ту же ошибку, поэтому пересоздаём цепочку кэш -> DataSource -> MediaSource.
      */
     private fun rebuildSourceAfterError() {
+        val streamState = currentFileState?.takeIf {
+            it.type == "streaming" && !it.streamUrl.isNullOrBlank()
+        }
         val fileName = currentVideoFile
-        if (fileName.isNullOrEmpty() || isDestroyed || isFinishing) {
-            Log.w(TAG, "rebuildSourceAfterError: нет файла для повторной загрузки")
+        if ((fileName.isNullOrEmpty() && streamState == null) || isDestroyed || isFinishing) {
+            Log.w(TAG, "rebuildSourceAfterError: нет источника для повторной загрузки")
             return
         }
         val wasPlaceholder = playbackFlags.isPlayingPlaceholder
-        Log.w(TAG, "Rebuilding media source for $fileName (placeholder=$wasPlaceholder)")
+        Log.w(
+            TAG,
+            "Rebuilding media source for ${fileName ?: streamState?.streamUrl} (placeholder=$wasPlaceholder)"
+        )
 
         try {
             player?.stop()
@@ -1970,8 +2005,11 @@ class MainActivity : AppCompatActivity() {
             cancelPendingBuffer("rebuildSourceAfterError")
             bufferPlayer?.stop()
             bufferPlayer?.clearMediaItems()
-            releaseSimpleCache()
-            initializeSimpleCache()
+            // Стримы идут мимо SimpleCache — пересоздавать её не нужно.
+            if (streamState == null) {
+                releaseSimpleCache()
+                initializeSimpleCache()
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Error rebuilding cache: ${e.message}", e)
         }
@@ -1979,13 +2017,18 @@ class MainActivity : AppCompatActivity() {
         // Принудительно обходим fast-path isSameFile в playVideo().
         currentVideoFile = null
         playbackFlags.isLoadingPlaceholder = false
-        // playVideo()/playAudio() сбрасывают счётчик в prepareContentPlayback —
+        // playVideo()/playStream() сбрасывают счётчик в prepareContentPlayback —
         // сохраняем его, иначе retry станет бесконечным.
         val attempts = errorRetryCount
-        if (currentFileState?.type == "audio") {
-            playAudio(fileName)
-        } else {
-            playVideo(fileName, wasPlaceholder)
+        when {
+            streamState != null -> {
+                // Стрим нельзя пересобирать через playVideo(): это уходит в
+                // /api/files/resolve по safe_name канала и даёт 404.
+                Log.w(TAG, "Rebuilding stream media source for ${streamState.streamUrl}")
+                playStream(streamState.streamUrl!!, streamState.streamProtocol ?: "auto", fileName ?: "")
+            }
+            currentFileState?.type == "audio" -> playAudio(fileName!!)
+            else -> playVideo(fileName!!, wasPlaceholder)
         }
         errorRetryCount = attempts
     }
@@ -2437,16 +2480,25 @@ class MainActivity : AppCompatActivity() {
 
             val dataSourceFactory = DefaultDataSource.Factory(this, httpDataSourceFactory)
             
+            val effectiveProtocol = normalizeStreamProtocol(streamProtocol, fullStreamUrl)
+            // ProgressiveMediaSource определяет контейнер по первым байтам (включая
+            // MPEG-TS); HLS-парсер здесь не участвует — raw не является плейлистом.
+            // MimeType в MediaItem не влияет на выбор экстрактора, поэтому не задаём его.
             val mediaItem = MediaItem.fromUri(fullStreamUrl)
-            val effectiveProtocol = when {
-                streamProtocol.equals("dash", ignoreCase = true) || fullStreamUrl.contains(".mpd", ignoreCase = true) -> "dash"
-                streamProtocol.equals("hls", ignoreCase = true) || fullStreamUrl.contains(".m3u8", ignoreCase = true) -> "hls"
-                else -> streamProtocol.lowercase()
-            }
 
             Log.i(
                 TAG,
                 "Loading stream: protocol=$streamProtocol effectiveProtocol=$effectiveProtocol url=$fullStreamUrl"
+            )
+
+            // Состояние обновляем сразу, не дожидаясь 300 мс освобождения плеера:
+            // retry после ошибки должен видеть исходный URL и итоговый протокол.
+            currentFileState = FileState(
+                type = "streaming",
+                file = originalFileName,
+                page = 1,
+                streamProtocol = effectiveProtocol,
+                streamUrl = fullStreamUrl
             )
 
             val mediaSource = when (effectiveProtocol) {
@@ -2460,11 +2512,9 @@ class MainActivity : AppCompatActivity() {
                         .createMediaSource(mediaItem)
                 }
                 else -> {
-                    // Для неизвестных режимов используем HLS fallback,
-                    // чтобы не ломать старые конфигурации стримов.
-                    
-                    HlsMediaSource.Factory(dataSourceFactory)
-                        .setAllowChunklessPreparation(true)
+                    // raw/MP4/MP2T и неизвестные протоколы идут через
+                    // ProgressiveMediaSource, а не через HLS fallback.
+                    ProgressiveMediaSource.Factory(dataSourceFactory)
                         .createMediaSource(mediaItem)
                 }
             }
@@ -2505,7 +2555,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     
                     playbackFlags.isPlayingPlaceholder = false
-                    currentFileState = FileState("streaming", originalFileName, 1, streamProtocol = streamProtocol)
+                    // currentFileState уже выставлен выше — не ждём 300 мс release.
                     // Сбрасываем флаг переключения после загрузки контента (как в videojs)
                     playbackFlags.skipPlaceholderOnVideoEnd = false
                     startProgressUpdates()
