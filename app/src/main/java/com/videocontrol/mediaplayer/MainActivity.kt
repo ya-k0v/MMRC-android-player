@@ -2579,11 +2579,11 @@ class MainActivity : AppCompatActivity() {
                     return@safeReleasePlayer
                 }
                 
-                    // Инициализируем новый контент
-                    try {
-                        targetView.player = targetPlayer
-                        targetView.visibility = if (autoPlay) View.VISIBLE else View.GONE
-                        targetView.alpha = if (autoPlay) 1f else 0f
+                // Инициализируем новый контент
+                try {
+                    targetView.player = targetPlayer
+                    targetView.visibility = if (autoPlay) View.VISIBLE else View.GONE
+                    targetView.alpha = if (autoPlay) 1f else 0f
                     targetView.bringToFront()
                     statusText.bringToFront()
                     
