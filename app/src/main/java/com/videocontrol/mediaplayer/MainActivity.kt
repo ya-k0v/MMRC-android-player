@@ -1063,6 +1063,15 @@ class MainActivity : AppCompatActivity() {
                             return
                         }
 
+                        // Заглушка должна восстанавливаться с сервера, а не
+                        // повторно читать потенциально повреждённый cache.
+                        if (playbackFlags.isPlayingPlaceholder) {
+                            Log.w(TAG, "Ошибка заглушки: запланирована повторная загрузка с сервера")
+                            errorRetryCount = 0
+                            schedulePlaceholderReloadFromServer()
+                            return
+                        }
+
                             val maxAttempts = if (!playbackFlags.isPlayingPlaceholder) 5 else maxRetryAttempts
                             
                             showStatus("Ошибка воспроизведения, попытка $errorRetryCount/$maxAttempts...")
@@ -2916,7 +2925,9 @@ class MainActivity : AppCompatActivity() {
                             isFirstResource: Boolean
                         ): Boolean {
                             Log.e(TAG, "Glide failed to load image: $imageUrl", e)
-                            if (!playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                            if (playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                                schedulePlaceholderReloadFromServer()
+                            } else if (!playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
                                 mainHandler.postDelayed({
                                     if (!isDestroyed && !isFinishing && !playbackFlags.isPlayingPlaceholder) {
                                         Log.w(TAG, "Ошибка загрузки изображения, возврат на заглушку")
@@ -3031,7 +3042,9 @@ class MainActivity : AppCompatActivity() {
                             isFirstResource: Boolean
                         ): Boolean {
                             Log.e(TAG, "Glide failed to load image: $imageUrl", e)
-                            if (!playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                            if (playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                                schedulePlaceholderReloadFromServer()
+                            } else if (!playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
                                 mainHandler.postDelayed({
                                     if (!isDestroyed && !isFinishing && !playbackFlags.isPlayingPlaceholder) {
                                         Log.w(TAG, "Ошибка загрузки изображения, возврат на заглушку")
@@ -3065,7 +3078,9 @@ class MainActivity : AppCompatActivity() {
                             isFirstResource: Boolean
                         ): Boolean {
                             Log.e(TAG, "Glide failed to load image: $imageUrl", e)
-                            if (!playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                            if (playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                                schedulePlaceholderReloadFromServer()
+                            } else if (!playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
                                 mainHandler.postDelayed({
                                     if (!isDestroyed && !isFinishing && !playbackFlags.isPlayingPlaceholder) {
                                         Log.w(TAG, "Ошибка загрузки изображения, возврат на заглушку")
@@ -3084,7 +3099,9 @@ class MainActivity : AppCompatActivity() {
             Log.e(TAG, "Error loading image with Glide", e)
             if (!isDestroyed && !isFinishing) {
                 showStatus("Ошибка загрузки изображения")
-                if (!playbackFlags.isPlayingPlaceholder) {
+                if (playbackFlags.isPlayingPlaceholder) {
+                    schedulePlaceholderReloadFromServer()
+                } else {
                     mainHandler.postDelayed({
                         if (!isDestroyed && !isFinishing && !playbackFlags.isPlayingPlaceholder) {
                             Log.w(TAG, "Ошибка загрузки изображения, возврат на заглушку")
@@ -3202,8 +3219,15 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         override fun onLoadCleared(placeholder: android.graphics.drawable.Drawable?) {
-                // Glide очищает ресурс - это нормально
-            }
+                            // Glide очищает ресурс - это нормально
+                        }
+
+                        override fun onLoadFailed(errorDrawable: android.graphics.drawable.Drawable?) {
+                            if (playbackFlags.isPlayingPlaceholder && !isDestroyed && !isFinishing) {
+                                Log.e(TAG, "Glide crossfade failed for placeholder")
+                                schedulePlaceholderReloadFromServer()
+                            }
+                        }
         })
     }
     
@@ -3295,6 +3319,42 @@ class MainActivity : AppCompatActivity() {
         
         // Кэша нет - запрашиваем заглушку с сервера (только первый раз)
         loadPlaceholderFromServer()
+    }
+
+    /**
+     * Загружает заглушку заново после ошибки декодирования/чтения.
+     *
+     * Важно: повторный prepare() на том же MediaSource может снова читать
+     * повреждённый SimpleCache. Поэтому сбрасываем выбранную заглушку,
+     * очищаем локальный cache и запрашиваем имя и байты заново с сервера.
+     */
+    private fun reloadPlaceholderFromServer() {
+        if (isDestroyed || isFinishing) return
+
+        cachedPlaceholderFile = null
+        cachedPlaceholderType = null
+        placeholderTimestamp = System.currentTimeMillis()
+        playbackFlags.isLoadingPlaceholder = false
+
+        try {
+            releaseSimpleCache()
+            File(cacheDir, "video_cache").deleteRecursively()
+            initializeSimpleCache()
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось очистить кэш заглушки: ${e.message}", e)
+        }
+
+        loadPlaceholder(forceReload = true)
+    }
+
+    private fun schedulePlaceholderReloadFromServer() {
+        retryRunnable?.let { mainHandler.removeCallbacks(it) }
+        retryRunnable = Runnable {
+            if (isDestroyed || isFinishing || !playbackFlags.isPlayingPlaceholder) return@Runnable
+            reloadPlaceholderFromServer()
+        }
+        // Не создаём частый цикл запросов при неисправном файле/сети.
+        mainHandler.postDelayed(retryRunnable!!, 10000)
     }
     
     private fun loadPlaceholderFromServer() {
@@ -4004,4 +4064,3 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 }
-
