@@ -118,6 +118,15 @@ data class FileState(
     val streamUrl: String? = null
 )
 
+private data class WallPreload(
+    val sessionId: String,
+    val fileName: String,
+    val originDeviceId: String?,
+    val receivedAtMs: Long,
+    var readySent: Boolean = false,
+    var startRunnable: Runnable? = null
+)
+
 // State Machine для состояний плеера
 sealed class PlayerState {
     object Idle : PlayerState()
@@ -218,6 +227,10 @@ class MainActivity : AppCompatActivity() {
     private var awaitingVolumeSync = false
     private var pendingVolumeCommand: JSONObject? = null // Отложенная команда громкости
     private var pendingSyncedPlayRunnable: Runnable? = null
+    private var wallPreload: WallPreload? = null
+    private var wallPlaybackSessionId: String? = null
+    private var wallPlaybackDeadlineElapsed: Long = 0L
+    private var wallCorrectionRunnable: Runnable? = null
 
     private val TAG = "MMRCPlayer"
     private val userAgent by lazy { "MMRC/${BuildConfig.VERSION_NAME}" }
@@ -1005,6 +1018,18 @@ class MainActivity : AppCompatActivity() {
                                     errorRetryCount = 0
                                     PlayerMetrics.noteReady()
                                     hideStatus()
+                                    wallPreload?.let { preload ->
+                                        if (!preload.readySent && preload.sessionId.isNotBlank()) {
+                                            preload.readySent = true
+                                            socket?.emit("player/wall-ready", JSONObject().apply {
+                                                put("sessionId", preload.sessionId)
+                                                put("clientNow", System.currentTimeMillis())
+                                                put("clientReceivedAt", preload.receivedAtMs)
+                                                put("clientSentAt", System.currentTimeMillis())
+                                            })
+                                            Log.i(TAG, "Video wall preload ready: ${preload.sessionId}")
+                                        }
+                                    }
                                 }
                                 }
 
@@ -1050,6 +1075,13 @@ class MainActivity : AppCompatActivity() {
 
                         Log.e(TAG, "Player error (${if (isActivePlayer) "active" else "buffer"}): ${error.message} (attempt $errorRetryCount/$maxRetryAttempts)", error)
                         PlayerMetrics.noteSourceError()
+
+                        wallPreload?.let { preload ->
+                            if (!preload.readySent) {
+                                emitWallError(preload.sessionId, "decode_failed:${error.errorCodeName}")
+                                wallPreload = null
+                            }
+                        }
 
                         if (!isActivePlayer) {
                             pendingPlayer = null
@@ -1293,6 +1325,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            socket?.on("player/wall-preload") { args ->
+                val data = args.firstOrNull() as? JSONObject ?: return@on
+                runOnUiThread { handleWallPreload(data) }
+            }
+
+            socket?.on("player/wall-play") { args ->
+                val data = args.firstOrNull() as? JSONObject ?: return@on
+                runOnUiThread { handleWallPlay(data) }
+            }
+
             socket?.on("player/pause") {
                 runOnUiThread {
                     if (playbackFlags.isPlayingPlaceholder) {
@@ -1346,6 +1388,7 @@ class MainActivity : AppCompatActivity() {
                     pendingSyncedPlayRunnable = null
                 }
                 runOnUiThread {
+                    cancelWallPlayback()
                     if (playbackFlags.isPlayingPlaceholder && reason != "placeholder_refresh") {
                         // Не трогаем retry заглушки — это единственный шанс её восстановить.
                         return@runOnUiThread
@@ -1644,7 +1687,132 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun emitWallError(sessionId: String, error: String) {
+        if (sessionId.isBlank()) return
+        socket?.emit("player/wall-error", JSONObject().apply {
+            put("sessionId", sessionId)
+            put("error", error.take(200))
+        })
+    }
+
+    private fun cancelWallPlayback() {
+        wallPreload?.startRunnable?.let { mainHandler.removeCallbacks(it) }
+        wallPreload = null
+        wallCorrectionRunnable?.let { mainHandler.removeCallbacks(it) }
+        wallCorrectionRunnable = null
+        wallPlaybackSessionId = null
+        wallPlaybackDeadlineElapsed = 0L
+        player?.setPlaybackSpeed(1f)
+    }
+
+    private fun handleWallPreload(data: JSONObject) {
+        if (!isActivityValid()) return
+        cancelWallPlayback()
+
+        val sessionId = data.optString("sessionId").trim()
+        val fileName = data.optString("file").trim()
+        val type = data.optString("type", "video").trim().lowercase()
+        val originDeviceId = data.optString("originDeviceId").takeIf { it.isNotBlank() }
+        if (sessionId.isBlank() || fileName.isBlank()) return
+        if (type != "video" && type != "audio") {
+            emitWallError(sessionId, "unsupported_type:$type")
+            return
+        }
+
+        contentDeviceId = originDeviceId ?: DEVICE_ID
+        if (!ensurePlayerInitialized()) {
+            emitWallError(sessionId, "player_not_initialized")
+            return
+        }
+
+        val mediaUrl = "$SERVER_URL/api/files/resolve/" +
+            "${Uri.encode(contentDeviceId)}/${Uri.encode(fileName)}"
+        val preload = WallPreload(
+            sessionId = sessionId,
+            fileName = fileName,
+            originDeviceId = originDeviceId,
+            receivedAtMs = System.currentTimeMillis()
+        )
+        wallPreload = preload
+        stopProgressUpdates()
+        currentVideoFile = fileName
+        savedPosition = 0
+        prepareContentPlayback(ContentType.Video) {
+            playbackFlags.isPlayingPlaceholder = false
+            playbackFlags.skipPlaceholderOnVideoEnd = false
+            errorRetryCount = 0
+        }
+        if (type == "audio") {
+            loadNewAudio(mediaUrl, fileName, player!!, playerView, autoPlay = false)
+        } else {
+            loadNewVideo(mediaUrl, fileName, false, player!!, playerView, autoPlay = false)
+        }
+    }
+
+    private fun handleWallPlay(data: JSONObject) {
+        if (!isActivityValid()) return
+        val sessionId = data.optString("sessionId").trim()
+        val preload = wallPreload
+        if (preload == null || preload.sessionId != sessionId || player == null) {
+            emitWallError(sessionId, "preload_missing")
+            return
+        }
+
+        preload.startRunnable?.let { mainHandler.removeCallbacks(it) }
+        val offsetMs = data.optLong("clockOffsetMs", 0L)
+        val startAtMs = data.optLong("startAt", 0L)
+        if (startAtMs <= 0L) {
+            emitWallError(sessionId, "invalid_start_at")
+            return
+        }
+        val localStartAtMs = startAtMs - offsetMs
+        val delayMs = max(0L, localStartAtMs - System.currentTimeMillis())
+        val deadlineElapsed = SystemClock.elapsedRealtime() +
+            (localStartAtMs - System.currentTimeMillis())
+        val startRunnable = Runnable {
+            if (wallPreload !== preload || player == null) return@Runnable
+            val lateMs = max(0L, SystemClock.elapsedRealtime() - deadlineElapsed)
+            player?.apply {
+                seekTo(lateMs)
+                playWhenReady = true
+                play()
+            }
+            playerView.visibility = View.VISIBLE
+            playerView.alpha = 1f
+            wallPreload = null
+            wallPlaybackSessionId = sessionId
+            wallPlaybackDeadlineElapsed = deadlineElapsed
+            startWallCorrection()
+            startProgressUpdates()
+        }
+        preload.startRunnable = startRunnable
+        mainHandler.postDelayed(startRunnable, delayMs)
+    }
+
+    private fun startWallCorrection() {
+        wallCorrectionRunnable?.let { mainHandler.removeCallbacks(it) }
+        val correction = object : Runnable {
+            override fun run() {
+                val activePlayer = player
+                if (wallPlaybackSessionId == null || activePlayer == null || !activePlayer.isPlaying) return
+                val expectedMs = max(0L, SystemClock.elapsedRealtime() - wallPlaybackDeadlineElapsed)
+                val driftMs = activePlayer.currentPosition - expectedMs
+                if (kotlin.math.abs(driftMs) > 120L) {
+                    activePlayer.seekTo(expectedMs)
+                    activePlayer.setPlaybackSpeed(1f)
+                } else {
+                    val speed = (1f - (driftMs / 1000f) * 0.2f).coerceIn(0.985f, 1.015f)
+                    activePlayer.setPlaybackSpeed(speed)
+                }
+                mainHandler.postDelayed(this, 500L)
+            }
+        }
+        wallCorrectionRunnable = correction
+        mainHandler.post(correction)
+    }
+
     private fun handlePlay(data: JSONObject) {
+        cancelWallPlayback()
         try {
             val rawType = data.optString("type")
             val type = rawType.takeIf { it.isNotBlank() }
@@ -2282,7 +2450,8 @@ class MainActivity : AppCompatActivity() {
         audioUrl: String,
         originalFileName: String,
         targetPlayer: ExoPlayer,
-        targetView: PlayerView
+        targetView: PlayerView,
+        autoPlay: Boolean = true
     ) {
         try {
             val httpDataSourceFactory = DefaultHttpDataSource.Factory().apply {
@@ -2332,14 +2501,14 @@ class MainActivity : AppCompatActivity() {
                         setMediaSource(mediaSource)
                         repeatMode = Player.REPEAT_MODE_OFF
                         prepare()
-                        playWhenReady = true
-                        play()
+                        playWhenReady = autoPlay
+                        if (autoPlay) play()
                     }
 
                     playbackFlags.isPlayingPlaceholder = false
                     currentFileState = FileState("audio", originalFileName, 1)
                     playbackFlags.skipPlaceholderOnVideoEnd = false
-                    startProgressUpdates()
+                    if (autoPlay) startProgressUpdates()
                 } catch (e: Exception) {
                     Log.e(TAG, "Error initializing audio source", e)
                     if (!isDestroyed && !isFinishing) {
@@ -2364,7 +2533,8 @@ class MainActivity : AppCompatActivity() {
         originalFileName: String,
         isPlaceholder: Boolean,
         targetPlayer: ExoPlayer,
-        targetView: PlayerView
+        targetView: PlayerView,
+        autoPlay: Boolean = true
     ) {
         try {
             
@@ -2409,11 +2579,11 @@ class MainActivity : AppCompatActivity() {
                     return@safeReleasePlayer
                 }
                 
-                // Инициализируем новый контент
-                try {
-                    targetView.player = targetPlayer
-                    targetView.visibility = View.VISIBLE
-                    targetView.alpha = 1f
+                    // Инициализируем новый контент
+                    try {
+                        targetView.player = targetPlayer
+                        targetView.visibility = if (autoPlay) View.VISIBLE else View.GONE
+                        targetView.alpha = if (autoPlay) 1f else 0f
                     targetView.bringToFront()
                     statusText.bringToFront()
                     
@@ -2421,8 +2591,8 @@ class MainActivity : AppCompatActivity() {
                         setMediaSource(mediaSource)
                         repeatMode = if (isPlaceholder) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                         prepare()
-                        playWhenReady = true
-                        play()
+                        playWhenReady = autoPlay
+                        if (autoPlay) play()
                     }
                     
                     playbackFlags.isPlayingPlaceholder = isPlaceholder
