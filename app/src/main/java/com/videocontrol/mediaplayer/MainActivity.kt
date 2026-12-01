@@ -1304,8 +1304,8 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val delayMs = when {
-                        startDelayHintMs > 0L -> max(0L, startDelayHintMs)
                         startAtMs > 0L -> max(0L, startAtMs - System.currentTimeMillis())
+                        startDelayHintMs > 0L -> max(0L, startDelayHintMs)
                         else -> 0L
                     }
 
