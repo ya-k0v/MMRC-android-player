@@ -1297,6 +1297,7 @@ class MainActivity : AppCompatActivity() {
                     val data = args[0] as? JSONObject ?: return@on
                     val startAtMs = data.optLong("startAt", 0L)
                     val startDelayHintMs = data.optLong("startDelayMs", 0L)
+                    val startInMs = data.optLong("startInMs", -1L)
 
                     pendingSyncedPlayRunnable?.let {
                         mainHandler.removeCallbacks(it)
@@ -1304,6 +1305,9 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val delayMs = when {
+                        // Relative start: only the monotonic handler delay is used,
+                        // so the device wall clock (and NTP) does not matter.
+                        startInMs >= 0L -> startInMs
                         startAtMs > 0L -> max(0L, startAtMs - System.currentTimeMillis())
                         startDelayHintMs > 0L -> max(0L, startDelayHintMs)
                         else -> 0L
@@ -1759,16 +1763,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         preload.startRunnable?.let { mainHandler.removeCallbacks(it) }
+        val startInMs = data.optLong("startInMs", -1L)
         val offsetMs = data.optLong("clockOffsetMs", 0L)
         val startAtMs = data.optLong("startAt", 0L)
-        if (startAtMs <= 0L) {
-            emitWallError(sessionId, "invalid_start_at")
-            return
+        val delayMs: Long
+        if (startInMs >= 0L) {
+            // Относительная задержка от момента получения команды: системные
+            // часы устройства и NTP не участвуют, таймер монотонный.
+            delayMs = startInMs
+        } else {
+            if (startAtMs <= 0L) {
+                emitWallError(sessionId, "invalid_start_at")
+                return
+            }
+            val localStartAtMs = startAtMs - offsetMs
+            delayMs = max(0L, localStartAtMs - System.currentTimeMillis())
         }
-        val localStartAtMs = startAtMs - offsetMs
-        val delayMs = max(0L, localStartAtMs - System.currentTimeMillis())
-        val deadlineElapsed = SystemClock.elapsedRealtime() +
-            (localStartAtMs - System.currentTimeMillis())
+        val deadlineElapsed = SystemClock.elapsedRealtime() + delayMs
         val startRunnable = Runnable {
             if (wallPreload !== preload || player == null) return@Runnable
             val lateMs = max(0L, SystemClock.elapsedRealtime() - deadlineElapsed)
